@@ -14,6 +14,11 @@ from pathlib import Path
 WINDOW = timedelta(minutes=15)
 MIN_TARGETS = 4
 MIN_BASELINE_EVENTS = 3
+SIGNAL_LABELS = {
+    "success_after_spray_pattern": "Korelasi lintas akun",
+    "unseen_device": "Perangkat baru",
+    "unseen_utc_hour": "Jam baru",
+}
 
 
 @dataclass(frozen=True)
@@ -124,26 +129,97 @@ def replay(history, evaluation, threshold):
                 timeline.append(event)
 
 
-def evaluate(results, path):
+def load_labels(path, results):
     labels = json.loads(path.read_text(encoding="utf-8"))
-    if set(labels) != {result["event_id"] for result in results}:
+    if not isinstance(labels, dict) or set(labels) != {row["event_id"] for row in results}:
         raise ValueError("evaluation requires exactly one label for every successful sign-in")
+    for event_id, label in labels.items():
+        if type(label) is not bool:
+            raise ValueError(f"label for {event_id} must be a boolean")
+    return labels
+
+
+def ratio(numerator, denominator):
+    return numerator / denominator if denominator else None
+
+
+def evaluate(results, labels, threshold):
     outcomes = {"tp": [], "fp": [], "tn": [], "fn": []}
     for result in results:
         event_id = result["event_id"]
-        label = labels[event_id]
-        if type(label) is not bool:
-            raise ValueError(f"label for {event_id} must be a boolean")
-        key = ("t" if result["alert"] == label else "f") + ("p" if result["alert"] else "n")
+        alert = result["score"] >= threshold
+        key = ("t" if alert == labels[event_id] else "f") + ("p" if alert else "n")
         outcomes[key].append(event_id)
     tp = len(outcomes["tp"])
     fp = len(outcomes["fp"])
     fn = len(outcomes["fn"])
     return {
         "outcomes": outcomes,
-        "precision": tp / (tp + fp) if tp + fp else None,
-        "recall": tp / (tp + fn) if tp + fn else None,
+        "precision": ratio(tp, tp + fp),
+        "recall": ratio(tp, tp + fn),
+        "f1": ratio(2 * tp, 2 * tp + fp + fn),
+        "alerts_per_1000": ratio(1000 * (tp + fp), len(results)),
     }
+
+
+def print_table(headers, rows):
+    lines = [headers, *(tuple(map(str, row)) for row in rows)]
+    widths = [max(map(len, column)) for column in zip(*lines)]
+    for index, line in enumerate(lines):
+        print("  ".join(cell.ljust(width) for cell, width in zip(line, widths)).rstrip())
+        if index == 0:
+            print("  ".join("-" * width for width in widths))
+
+
+def percent(value):
+    return f"{value:.1%}" if value is not None else "N/A"
+
+
+def print_report(output):
+    results = output["sign_ins"]
+    alerts = sorted((row for row in results if row["alert"]), key=lambda row: -row["score"])
+    print(f"Login berhasil: {len(results)} | Alert: {len(alerts)} | Threshold: {output['threshold']}")
+    print()
+    if alerts:
+        print_table(
+            ("ID", "Pengguna", "IP", "Skor", "Sinyal (poin)", "ID bukti"),
+            (
+                (
+                    row["event_id"], row["user"], row["ip"], row["score"],
+                    ", ".join(f"{SIGNAL_LABELS[signal]} +{points}"
+                              for signal, points in row["signals"].items()),
+                    ", ".join(row["failure_evidence"]) or "-",
+                )
+                for row in alerts
+            ),
+        )
+    else:
+        print("Tidak ada alert pada threshold ini.")
+
+    print()
+    if "evaluation" not in output:
+        print("Tambahkan --labels untuk menghitung precision dan recall.")
+        return
+
+    summaries = output.get("threshold_comparison", [
+        {"threshold": output["threshold"], **output["evaluation"]},
+    ])
+    rows = []
+    for summary in summaries:
+        outcomes = summary["outcomes"]
+        alert_rate = summary["alerts_per_1000"]
+        rows.append((
+            summary["threshold"], len(outcomes["tp"]) + len(outcomes["fp"]),
+            *(len(outcomes[key]) for key in ("tp", "fp", "tn", "fn")),
+            percent(summary["precision"]), percent(summary["recall"]),
+            percent(summary["f1"]), f"{alert_rate:.1f}" if alert_rate is not None else "N/A",
+        ))
+    print("Evaluasi berdasarkan label")
+    print_table(("Threshold", "Alert", "TP", "FP", "TN", "FN", "Precision", "Recall", "F1",
+                 "Alert/1000"), rows)
+    outcomes = output["evaluation"]["outcomes"]
+    print(f"\nID alert palsu: {', '.join(outcomes['fp']) or '-'}")
+    print(f"ID kasus terlewat: {', '.join(outcomes['fn']) or '-'}")
 
 
 def main():
@@ -152,17 +228,32 @@ def main():
     parser.add_argument("events", type=Path)
     parser.add_argument("--labels", type=Path)
     parser.add_argument("--threshold", type=int, default=60)
+    parser.add_argument("--compare-thresholds", type=int, nargs="+", default=[],
+                        help="evaluate additional thresholds on the same scored sign-ins")
+    parser.add_argument("--format", choices=("table", "json"), default="table")
     args = parser.parse_args()
-    if not 1 <= args.threshold <= 85:
-        parser.error("threshold must be between 1 and 85")
+    thresholds = sorted({args.threshold, *args.compare_thresholds}, reverse=True)
+    if any(not 1 <= threshold <= 85 for threshold in thresholds):
+        parser.error("thresholds must be between 1 and 85")
+    if args.compare_thresholds and args.labels is None:
+        parser.error("--compare-thresholds requires --labels")
     try:
         results = list(replay(load_events(args.baseline), load_events(args.events), args.threshold))
         output = {"threshold": args.threshold, "sign_ins": results}
         if args.labels is not None:
-            output["evaluation"] = evaluate(results, args.labels)
+            labels = load_labels(args.labels, results)
+            evaluations = {threshold: evaluate(results, labels, threshold) for threshold in thresholds}
+            output["evaluation"] = evaluations[args.threshold]
+            if args.compare_thresholds:
+                output["threshold_comparison"] = [
+                    {"threshold": threshold, **summary} for threshold, summary in evaluations.items()
+                ]
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    print(json.dumps(output, indent=2))
+    if args.format == "json":
+        print(json.dumps(output, indent=2))
+    else:
+        print_report(output)
 
 
 if __name__ == "__main__":

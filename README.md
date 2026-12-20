@@ -4,15 +4,24 @@ Proyek portofolio *Detection Engineering* untuk memprioritaskan login berhasil y
 
 ## Jalankan demo
 
-Ekstrak ZIP dan buka terminal di folder proyek. Gunakan Python 3.11 atau lebih baru. Semua modul berasal dari pustaka standar Python.
+Buka PowerShell di folder repo. Gunakan Python 3.11 atau lebih baru. Semua modul berasal dari pustaka standar Python.
 
 ```powershell
 python detect.py fixtures/baseline.csv fixtures/replay.csv --labels fixtures/labels.json
-python detect.py fixtures/baseline.csv fixtures/replay.csv --labels fixtures/labels.json --threshold 40
+python detect.py fixtures/baseline.csv fixtures/replay.csv --labels fixtures/labels.json --compare-thresholds 40 65 85
 python -m unittest -v
 ```
 
-JSON keluaran memuat skor dan sinyal setiap login berhasil, status ketersediaan baseline, dan ID login gagal yang mendukung korelasi. Opsi `--labels` menambahkan daftar TP, FP, TN, dan FN beserta precision dan recall.
+Tabel alert diurutkan dari skor tertinggi dan menampilkan bobot setiap sinyal serta ID bukti dari `fixtures/replay.csv`. `--threshold` menetapkan ambang untuk tabel alert, dengan nilai bawaan 60. `--labels` mengaktifkan evaluasi dan menampilkan ID alert palsu serta kasus terlewat pada ambang tersebut.
+
+`--compare-thresholds` menambahkan hasil evaluasi dari beberapa ambang ke tabel ringkasan dengan memakai skor dari satu replay. Bandingkan **precision** (proporsi alert yang tepat), **recall** (proporsi kasus positif yang tertangkap), **F1** (gabungan precision dan recall), dan **Alert/1000** (jumlah alert per 1.000 login berhasil). `N/A` muncul saat pembagi untuk metrik tersebut nol. Seluruh angka demo berasal dari sembilan login berlabel sintetis.
+
+Gunakan `--format json` untuk memproses hasil di PowerShell atau mengambil rincian semua login berhasil, termasuk yang skornya di bawah ambang.
+
+```powershell
+$hasil = python detect.py fixtures/baseline.csv fixtures/replay.csv --labels fixtures/labels.json --format json | ConvertFrom-Json
+$hasil.evaluation.outcomes
+```
 
 ## Desain deteksi
 
@@ -39,7 +48,7 @@ flowchart LR
 | `fixtures/baseline.csv` | Riwayat sintetis untuk membangun baseline |
 | `fixtures/replay.csv` | Kasus login normal, penyalahgunaan akun, dan kondisi batas |
 | `fixtures/labels.json` | Label buatan untuk sembilan login berhasil |
-| `test_detect.py` | Pengujian perilaku replay dan hasil evaluasi |
+| `test_detect.py` | Pengujian replay, evaluasi, tabel terminal, dan JSON |
 | `investigation.md` | Timeline satu alert, analisis kesalahan, dan batasan desain |
 
 Kontrak CSV memakai `id,timestamp,user,ip,outcome,device`. Timestamp harus memiliki zona waktu, `outcome` berisi `success` atau `failure`, dan kolom `device` boleh kosong. Semua akun, perangkat, dan kejadian di fixture dibuat untuk lab. Label dibaca setelah skor dihitung.
